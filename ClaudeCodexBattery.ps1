@@ -204,62 +204,132 @@ function Format-Duration {
     return "{0}m" -f $mins
 }
 
-function Get-ClaudeCachePath {
+$script:ClaudeUsageUrl   = "https://api.anthropic.com/api/oauth/usage"
+$script:ClaudeProfileUrl = "https://api.anthropic.com/api/oauth/profile"
+$script:ClaudeTokenUrl   = "https://platform.claude.com/v1/oauth/token"
+# Public OAuth client id for "Claude Code" (from the CLI binary / profile app uuid).
+$script:ClaudeClientId   = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+$script:ClaudeBeta       = "oauth-2025-04-20"
+
+function Get-ClaudeDataDir {
     $dir = Join-Path $env:LOCALAPPDATA "ClaudeCodexBattery"
     if (-not (Test-Path -LiteralPath $dir)) {
         try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch {}
     }
-    return (Join-Path $dir "claude-usage.json")
+    return $dir
 }
 
-# Reads the OAuth access token that Claude Code stores locally. Read-only: we
-# never write this file, so we can't invalidate the CLI's login. The token is
-# short-lived (a few hours) and refreshed automatically whenever Claude Code
-# runs, so an expired token just means we fall back to the last cached snapshot.
-function Get-ClaudeOAuthToken {
-    $path = Join-Path $HOME ".claude\.credentials.json"
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    try {
-        $cred = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).claudeAiOauth
-        if ($null -eq $cred -or -not $cred.accessToken) { return $null }
-        $expMs = [double]($cred.expiresAt)
-        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        # 60s skew guard; treat near-expiry as expired so we don't fire a doomed call.
-        $expired = ($expMs -gt 0 -and $expMs -lt ($nowMs + 60000))
-        return [pscustomobject]@{ Token = [string]$cred.accessToken; Expired = $expired }
-    } catch {
-        return $null
+function Get-ClaudeAccountsDir {
+    $dir = Join-Path (Get-ClaudeDataDir) "accounts"
+    if (-not (Test-Path -LiteralPath $dir)) {
+        try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch {}
     }
+    return $dir
 }
 
-# Calls the same endpoint Claude Code's /usage screen uses. Returns server-side,
-# account-wide utilization (reflects all devices + claude.ai), not local logs.
-function Invoke-ClaudeUsageApi {
-    param([string]$Token)
+function Enable-Tls12 {
     try {
         [Net.ServicePointManager]::SecurityProtocol = `
             [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch {}
-    try {
-        return Invoke-RestMethod -Method Get `
-            -Uri "https://api.anthropic.com/api/oauth/usage" `
-            -Headers @{
-                "Authorization"  = "Bearer $Token"
-                "anthropic-beta" = "oauth-2025-04-20"
-                "User-Agent"     = "claude-codex-battery-windows"
-            } `
-            -TimeoutSec 12 -ErrorAction Stop
-    } catch {
-        return $null
-    }
 }
 
-# Converts a /api/oauth/usage payload (live or cached) into battery limit states.
-# The shape here is identical to what the old usage-cache.json parser expected,
-# which is why the field names below (five_hour, seven_day, limits[].group/scope)
-# are unchanged from the original file-based implementation.
+# Short display label from an email: the local-part, capped so the HUD stays sane.
+function Get-EmailLabel {
+    param([string]$Email)
+    if (-not $Email) { return "claude" }
+    $local = ($Email -split "@")[0]
+    if (-not $local) { $local = $Email }
+    if ($local.Length -gt 12) { $local = $local.Substring(0, 12) }
+    return $local
+}
+
+# GET an OAuth-authenticated Claude endpoint (usage or profile). Null on error.
+function Invoke-ClaudeApiGet {
+    param([string]$Token, [string]$Url)
+    Enable-Tls12
+    try {
+        return Invoke-RestMethod -Method Get -Uri $Url `
+            -Headers @{
+                "Authorization"  = "Bearer $Token"
+                "anthropic-beta" = $script:ClaudeBeta
+                "User-Agent"     = "claude-codex-battery-windows"
+            } -TimeoutSec 12 -ErrorAction Stop
+    } catch { return $null }
+}
+
+function Get-ClaudeProfileEmail {
+    param([string]$Token)
+    $p = Invoke-ClaudeApiGet $Token $script:ClaudeProfileUrl
+    if ($null -eq $p) { return $null }
+    return [string](Get-Prop (Get-Prop $p "account") "email")
+}
+
+# Exchanges a refresh token for a fresh access token. Only ever used for SNAPSHOT
+# accounts (never the live CLI account), so the refresh-token rotation here cannot
+# disturb Claude Code's own login. Returns @{AccessToken;RefreshToken;ExpiresAt} or $null.
+function Invoke-ClaudeRefresh {
+    param([string]$RefreshToken)
+    if (-not $RefreshToken) { return $null }
+    Enable-Tls12
+
+    $r = $null
+    # Most Anthropic OAuth token endpoints accept JSON; fall back to the
+    # OAuth-standard form encoding if the server rejects the JSON body.
+    $jsonBody = @{
+        grant_type    = "refresh_token"
+        refresh_token = $RefreshToken
+        client_id     = $script:ClaudeClientId
+    } | ConvertTo-Json -Compress
+    try {
+        $r = Invoke-RestMethod -Method Post -Uri $script:ClaudeTokenUrl `
+            -Headers @{ "Content-Type" = "application/json"; "User-Agent" = "claude-codex-battery-windows" } `
+            -Body $jsonBody -TimeoutSec 12 -ErrorAction Stop
+    } catch {
+        try {
+            $formBody = "grant_type=refresh_token&refresh_token=$([uri]::EscapeDataString($RefreshToken))&client_id=$([uri]::EscapeDataString($script:ClaudeClientId))"
+            $r = Invoke-RestMethod -Method Post -Uri $script:ClaudeTokenUrl `
+                -Headers @{ "Content-Type" = "application/x-www-form-urlencoded"; "User-Agent" = "claude-codex-battery-windows" } `
+                -Body $formBody -TimeoutSec 12 -ErrorAction Stop
+        } catch { return $null }
+    }
+    if ($null -eq $r) { return $null }
+    $access  = Get-Prop $r "access_token";  if (-not $access)  { $access  = Get-Prop $r "accessToken" }
+    $refresh = Get-Prop $r "refresh_token"; if (-not $refresh) { $refresh = Get-Prop $r "refreshToken" }
+    $expIn   = Get-FirstNumber $r @("expires_in", "expiresIn")
+    if (-not $access) { return $null }
+    if (-not $refresh) { $refresh = $RefreshToken }
+    $expMs = if ($expIn) { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ([int64]$expIn * 1000) } else { 0 }
+    return [pscustomobject]@{ AccessToken = [string]$access; RefreshToken = [string]$refresh; ExpiresAt = [int64]$expMs }
+}
+
+function Save-ClaudeCache {
+    param([string]$Path, [string]$Email, [object]$Data, [int64]$At)
+    try {
+        ([pscustomobject]@{ fetchedAt = $At; email = $Email; data = $Data } | ConvertTo-Json -Depth 12 -Compress) |
+            Set-Content -LiteralPath $Path -Encoding UTF8
+    } catch {}
+}
+
+function Read-ClaudeCache {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-LiveClaudeCachePath { return (Join-Path (Get-ClaudeDataDir) "claude-live.json") }
+
+function Get-AccountCachePath {
+    param([string]$Email)
+    $safe = ($Email -replace '[^a-zA-Z0-9._-]', '_')
+    if (-not $safe) { $safe = "account" }
+    return (Join-Path (Get-ClaudeDataDir) ("cache-" + $safe + ".json"))
+}
+
+# Converts a /api/oauth/usage payload (live or cached) into a provider with one
+# battery per limit window. $Account becomes the group label shown on the HUD.
 function ConvertFrom-ClaudeUsageJson {
-    param([object]$Json, [int64]$MeasuredAt, [bool]$Stale)
+    param([object]$Json, [string]$Account, [int64]$MeasuredAt, [bool]$Stale)
 
     $limits = @()
     $five = New-WindowState (Get-Prop $Json "five_hour") "C5"
@@ -296,47 +366,113 @@ function ConvertFrom-ClaudeUsageJson {
 
     return [pscustomobject]@{
         Provider = "Claude"
-        Path = "https://api.anthropic.com/api/oauth/usage"
+        Group = $Account
+        Account = $Account
+        Path = $script:ClaudeUsageUrl
         MeasuredAt = $MeasuredAt
         Stale = $Stale
         Limits = $limits
     }
 }
 
-function Get-ClaudeUsage {
-    $cachePath = Get-ClaudeCachePath
-    $auth = Get-ClaudeOAuthToken
+# Reads the OAuth token Claude Code stored for the currently-logged-in account.
+# Read-only: we never write this file, so we can't invalidate the CLI login.
+function Get-LiveClaudeCredentials {
+    $path = Join-Path $HOME ".claude\.credentials.json"
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $cred = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).claudeAiOauth
+        if ($null -eq $cred -or -not $cred.accessToken) { return $null }
+        $expMs = [double]($cred.expiresAt)
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        return [pscustomobject]@{
+            Token = [string]$cred.accessToken
+            Expired = ($expMs -gt 0 -and $expMs -lt ($nowMs + 60000))
+        }
+    } catch { return $null }
+}
 
-    # Live path: valid token -> query the account-wide usage endpoint.
-    if ($auth -and -not $auth.Expired) {
-        $resp = Invoke-ClaudeUsageApi $auth.Token
-        if ($resp) {
+# Builds one Claude provider per account: the live (logged-in) account plus every
+# saved snapshot account under the accounts dir. Snapshots that resolve to the same
+# email as the live account are skipped, both to avoid duplicates and to avoid
+# refreshing a token the CLI is actively managing.
+function Get-ClaudeProviders {
+    $providers = @()
+    $liveEmail = $null
+
+    # 1) Live account (read-only; never refreshed here).
+    $live = Get-LiveClaudeCredentials
+    $liveCache = Get-LiveClaudeCachePath
+    $liveProv = $null
+    if ($live -and -not $live.Expired) {
+        $usage = Invoke-ClaudeApiGet $live.Token $script:ClaudeUsageUrl
+        if ($usage) {
+            $email = Get-ClaudeProfileEmail $live.Token
+            if (-not $email) { $c = Read-ClaudeCache $liveCache; if ($c) { $email = [string](Get-Prop $c "email") } }
             $now = Get-UnixNow
-            try {
-                $wrapped = [pscustomobject]@{ fetchedAt = $now; data = $resp }
-                ($wrapped | ConvertTo-Json -Depth 12 -Compress) |
-                    Set-Content -LiteralPath $cachePath -Encoding UTF8
-            } catch {}
-            $parsed = ConvertFrom-ClaudeUsageJson $resp $now $false
-            if ($parsed) { return $parsed }
+            Save-ClaudeCache $liveCache $email $usage $now
+            $liveProv = ConvertFrom-ClaudeUsageJson $usage (Get-EmailLabel $email) $now $false
+            $liveEmail = $email
         }
     }
+    if (-not $liveProv) {
+        $c = Read-ClaudeCache $liveCache
+        if ($c) {
+            $liveEmail = [string](Get-Prop $c "email")
+            $at = Get-FirstNumber $c @("fetchedAt"); if (-not $at) { $at = Get-UnixNow }
+            $liveProv = ConvertFrom-ClaudeUsageJson (Get-Prop $c "data") (Get-EmailLabel $liveEmail) ([int64]$at) $true
+        }
+    }
+    if ($liveProv) { $providers += $liveProv }
 
-    # Fallback: token missing/expired or call failed -> reuse last good snapshot,
-    # flagged Stale so the HUD can dim it. Refreshes next time Claude Code runs.
-    if (Test-Path -LiteralPath $cachePath) {
-        try {
-            $cache = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
-            $data = Get-Prop $cache "data"
-            $fetchedAt = Get-FirstNumber $cache @("fetchedAt")
-            if ($null -eq $fetchedAt) { $fetchedAt = Get-UnixNow }
-            if ($data) {
-                return ConvertFrom-ClaudeUsageJson $data ([int64]$fetchedAt) $true
+    # 2) Snapshot accounts (refreshed by us; safe because they are not the live CLI account).
+    $files = @()
+    try { $files = Get-ChildItem -LiteralPath (Get-ClaudeAccountsDir) -Filter "*.json" -File -ErrorAction SilentlyContinue } catch {}
+    foreach ($f in $files) {
+        $acc = $null
+        try { $acc = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        if ($null -eq $acc) { continue }
+
+        $email = [string](Get-Prop $acc "email")
+        if ($email -and $liveEmail -and ($email -ieq $liveEmail)) { continue }
+
+        $token = [string](Get-Prop $acc "accessToken")
+        $expMs = [double](Get-Prop $acc "expiresAt")
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ((-not $token) -or ($expMs -gt 0 -and $expMs -lt ($nowMs + 60000))) {
+            $refreshed = Invoke-ClaudeRefresh ([string](Get-Prop $acc "refreshToken"))
+            if ($refreshed) {
+                $token = $refreshed.AccessToken
+                $acc | Add-Member NoteProperty accessToken  $refreshed.AccessToken  -Force
+                $acc | Add-Member NoteProperty refreshToken $refreshed.RefreshToken -Force
+                $acc | Add-Member NoteProperty expiresAt    $refreshed.ExpiresAt    -Force
+                try { ($acc | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $f.FullName -Encoding UTF8 } catch {}
+            } else {
+                $token = $null
             }
-        } catch {}
+        }
+
+        $cachePath = Get-AccountCachePath $email
+        $prov = $null
+        if ($token) {
+            $usage = Invoke-ClaudeApiGet $token $script:ClaudeUsageUrl
+            if ($usage) {
+                $now = Get-UnixNow
+                Save-ClaudeCache $cachePath $email $usage $now
+                $prov = ConvertFrom-ClaudeUsageJson $usage (Get-EmailLabel $email) $now $false
+            }
+        }
+        if (-not $prov) {
+            $c = Read-ClaudeCache $cachePath
+            if ($c) {
+                $at = Get-FirstNumber $c @("fetchedAt"); if (-not $at) { $at = Get-UnixNow }
+                $prov = ConvertFrom-ClaudeUsageJson (Get-Prop $c "data") (Get-EmailLabel $email) ([int64]$at) $true
+            }
+        }
+        if ($prov) { $providers += $prov }
     }
 
-    return $null
+    return $providers
 }
 
 function New-SpendLimitState {
@@ -578,18 +714,19 @@ function Get-CodexUsage {
 
 function Get-UsageSnapshot {
     $providers = @()
-    $claude = Get-ClaudeUsage
+    foreach ($claude in @(Get-ClaudeProviders)) { if ($claude) { $providers += $claude } }
     $codex = Get-CodexUsage
-    if ($claude) { $providers += $claude }
     if ($codex) { $providers += $codex }
 
     $items = @()
     foreach ($provider in $providers) {
+        $group = Get-Prop $provider "Group"
+        if (-not $group) { $group = if ($provider.Provider -eq "Claude") { "C" } else { "X" } }
         foreach ($limit in @($provider.Limits)) {
             $kind = Get-Prop $limit "Kind"
             if (-not $kind) { $kind = "Percent" }
             $items += [pscustomobject]@{
-                Group = if ($provider.Provider -eq "Claude") { "C" } else { "X" }
+                Group = $group
                 Label = $limit.Label
                 Kind = [string]$kind
                 DisplayText = Get-Prop $limit "DisplayText"
@@ -598,6 +735,7 @@ function Get-UsageSnapshot {
                 ResetsAt = $limit.ResetsAt
                 Stale = [bool]$limit.Stale
                 Provider = $provider.Provider
+                Account = Get-Prop $provider "Account"
                 CreditUsed = Get-Prop $limit "CreditUsed"
                 CreditLimit = Get-Prop $limit "CreditLimit"
                 LatestDate = Get-Prop $limit "LatestDate"
@@ -677,13 +815,15 @@ function Get-SnapshotDetailText {
 
     $now = Get-UnixNow
     $lines = @(
-        "C = Claude, X = Codex",
+        "Groups are labeled by account (email prefix); X = Codex.",
         "Token pills show actual Codex token usage.",
         "Battery numbers show remaining percent for rate-limit windows.",
         ""
     )
 
     foreach ($item in @($Snapshot.Items)) {
+        $acct = Get-Prop $item "Account"
+        $prefix = if ($acct) { "[$acct] " } else { "" }
         if ($item.Kind -eq "Token") {
             $tokenParts = @()
             if ($item.LatestDate -and $null -ne $item.LatestTokens) {
@@ -698,7 +838,7 @@ function Get-SnapshotDetailText {
             if ($tokenParts.Count -eq 0) {
                 $tokenParts += ($item.DisplayText + " tokens")
             }
-            $lines += ("{0}: {1}" -f (Get-FriendlyLimitName $item), ($tokenParts -join ", "))
+            $lines += ("{0}{1}: {2}" -f $prefix, (Get-FriendlyLimitName $item), ($tokenParts -join ", "))
             continue
         }
 
@@ -714,7 +854,7 @@ function Get-SnapshotDetailText {
             $creditText = " - " + $item.CreditUsed + "/" + $item.CreditLimit + " credits"
         }
 
-        $lines += ("{0}: {1}% left ({2}% used){3}{4}" -f (Get-FriendlyLimitName $item), [Math]::Round($item.Remain), [Math]::Round($item.Used), $creditText, $reset)
+        $lines += ("{0}{1}: {2}% left ({3}% used){4}{5}" -f $prefix, (Get-FriendlyLimitName $item), [Math]::Round($item.Remain), [Math]::Round($item.Used), $creditText, $reset)
     }
 
     $lines += ""
@@ -779,7 +919,33 @@ $script:ShowFloatingBar = -not $NoFloatingBar
 $fontFamily = "Segoe UI"
 $barFont = New-Object System.Drawing.Font($fontFamily, 8, [System.Drawing.FontStyle]::Bold)
 $labelFont = New-Object System.Drawing.Font($fontFamily, 8, [System.Drawing.FontStyle]::Bold)
+$groupFont = New-Object System.Drawing.Font($fontFamily, 8, [System.Drawing.FontStyle]::Bold)
 $smallFont = New-Object System.Drawing.Font($fontFamily, 7, [System.Drawing.FontStyle]::Bold)
+
+# Off-screen graphics used only to measure group-label text width for layout.
+$script:MeasureGraphics = $null
+try { $script:MeasureGraphics = [System.Drawing.Graphics]::FromImage((New-Object System.Drawing.Bitmap 1, 1)) } catch {}
+
+# Group headers can be arbitrary text (account email prefixes), so we render them
+# with a real font instead of the pixel glyph set (which only covers 0-9/C/X).
+function Measure-GroupLabelWidth {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    if ($script:MeasureGraphics) {
+        try { return [int][Math]::Ceiling($script:MeasureGraphics.MeasureString($Text, $groupFont).Width) } catch {}
+    }
+    return ($Text.Length * 8)
+}
+
+function Draw-GroupLabel {
+    param([System.Drawing.Graphics]$Graphics, [string]$Text, [int]$X, [int]$Y)
+    $shadow = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(86, 86, 86))
+    $white = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
+    $Graphics.DrawString($Text, $groupFont, $shadow, ($X + 1), ($Y + 1))
+    $Graphics.DrawString($Text, $groupFont, $white, $X, $Y)
+    $shadow.Dispose()
+    $white.Dispose()
+}
 
 $script:TransparentColor = [System.Drawing.Color]::Fuchsia
 $script:PixelGlyphs = @{
@@ -935,7 +1101,7 @@ function Get-BarWidth {
     foreach ($item in $items) {
         if ($item.Group -ne $lastGroup) {
             if ($lastGroup) { $width += 20 }
-            $width += (Measure-PixelText $item.Group 4) + 12
+            $width += (Measure-GroupLabelWidth $item.Group) + 12
             $lastGroup = $item.Group
         } else {
             $width += 8
@@ -1137,9 +1303,8 @@ function New-HudBitmap {
         foreach ($item in $items) {
             if ($item.Group -ne $lastGroup) {
                 if ($lastGroup) { $x += 20 }
-                Draw-PixelText $g $item.Group ($x + 1) 8 ([System.Drawing.Color]::FromArgb(86, 86, 86)) 4
-                Draw-PixelText $g $item.Group $x 7 ([System.Drawing.Color]::White) 4
-                $x += (Measure-PixelText $item.Group 4) + 12
+                Draw-GroupLabel $g $item.Group $x 8
+                $x += (Measure-GroupLabelWidth $item.Group) + 12
                 $lastGroup = $item.Group
             } else {
                 $x += 8
