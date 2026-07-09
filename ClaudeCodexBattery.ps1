@@ -338,17 +338,51 @@ $script:ShowFloatingBar = -not $NoFloatingBar
 
 $fontFamily = "Segoe UI"
 $barFont = New-Object System.Drawing.Font($fontFamily, 8, [System.Drawing.FontStyle]::Bold)
-$labelFont = New-Object System.Drawing.Font($fontFamily, 9, [System.Drawing.FontStyle]::Bold)
-$smallFont = New-Object System.Drawing.Font($fontFamily, 7, [System.Drawing.FontStyle]::Regular)
+$labelFont = New-Object System.Drawing.Font($fontFamily, 8, [System.Drawing.FontStyle]::Bold)
+$smallFont = New-Object System.Drawing.Font($fontFamily, 7, [System.Drawing.FontStyle]::Bold)
+
+$script:TransparentColor = [System.Drawing.Color]::Fuchsia
+$script:PixelGlyphs = @{
+    "0" = @("111", "101", "101", "101", "111")
+    "1" = @("010", "110", "010", "010", "111")
+    "2" = @("111", "001", "111", "100", "111")
+    "3" = @("111", "001", "111", "001", "111")
+    "4" = @("101", "101", "111", "001", "001")
+    "5" = @("111", "100", "111", "001", "111")
+    "6" = @("111", "100", "111", "101", "111")
+    "7" = @("111", "001", "010", "010", "010")
+    "8" = @("111", "101", "111", "101", "111")
+    "9" = @("111", "101", "111", "001", "111")
+    "C" = @("111", "100", "100", "100", "111")
+    "X" = @("101", "101", "010", "101", "101")
+}
+
+function New-RoundedRectanglePath {
+    param(
+        [System.Drawing.Rectangle]$Rectangle,
+        [int]$Radius
+    )
+
+    $diameter = $Radius * 2
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path.AddArc($Rectangle.X, $Rectangle.Y, $diameter, $diameter, 180, 90)
+    $path.AddArc($Rectangle.Right - $diameter, $Rectangle.Y, $diameter, $diameter, 270, 90)
+    $path.AddArc($Rectangle.Right - $diameter, $Rectangle.Bottom - $diameter, $diameter, $diameter, 0, 90)
+    $path.AddArc($Rectangle.X, $Rectangle.Bottom - $diameter, $diameter, $diameter, 90, 90)
+    $path.CloseFigure()
+    return $path
+}
 
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.ShowInTaskbar = $false
 $form.TopMost = $true
-$form.BackColor = [System.Drawing.Color]::FromArgb(30, 32, 35)
+$form.BackColor = $script:TransparentColor
+$form.TransparencyKey = $script:TransparentColor
 $form.ForeColor = [System.Drawing.Color]::White
 $form.DoubleBuffered = $true
-$form.Height = 34
+$form.Height = 36
+$form.Opacity = 1.0
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 
 $script:Drag = $false
@@ -367,29 +401,84 @@ $form.Add_MouseMove({
 })
 $form.Add_MouseUp({ $script:Drag = $false })
 
+function Measure-PixelText {
+    param(
+        [string]$Text,
+        [int]$Scale = 2
+    )
+
+    $width = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $glyph = $script:PixelGlyphs[[string]$ch]
+        if ($glyph) {
+            $width += (($glyph[0].Length + 1) * $Scale)
+        } else {
+            $width += (2 * $Scale)
+        }
+    }
+
+    if ($width -gt 0) { $width -= $Scale }
+    return $width
+}
+
+function Draw-PixelText {
+    param(
+        [System.Drawing.Graphics]$Graphics,
+        [string]$Text,
+        [int]$X,
+        [int]$Y,
+        [System.Drawing.Color]$Color,
+        [int]$Scale = 2
+    )
+
+    $brush = New-Object System.Drawing.SolidBrush($Color)
+    $cx = $X
+    foreach ($ch in $Text.ToCharArray()) {
+        $glyph = $script:PixelGlyphs[[string]$ch]
+        if ($glyph) {
+            for ($row = 0; $row -lt $glyph.Count; $row++) {
+                for ($col = 0; $col -lt $glyph[$row].Length; $col++) {
+                    if ($glyph[$row][$col] -eq "1") {
+                        $Graphics.FillRectangle($brush, $cx + ($col * $Scale), $Y + ($row * $Scale), $Scale, $Scale)
+                    }
+                }
+            }
+            $cx += (($glyph[0].Length + 1) * $Scale)
+        } else {
+            $cx += (2 * $Scale)
+        }
+    }
+    $brush.Dispose()
+}
+
 function Get-BarWidth {
     param([object]$Snapshot)
 
     $items = @($Snapshot.Items)
-    if ($items.Count -eq 0) { return 250 }
+    if ($items.Count -eq 0) { return 230 }
 
-    $width = 12
+    $width = 42
     $lastGroup = ""
     foreach ($item in $items) {
         if ($item.Group -ne $lastGroup) {
-            if ($lastGroup) { $width += 10 }
-            $width += if ($item.Group -eq "C") { 54 } else { 48 }
+            if ($lastGroup) { $width += 22 }
+            $width += (Measure-PixelText $item.Group 2) + 13
             $lastGroup = $item.Group
         } else {
-            $width += 6
+            $width += 10
         }
-        $width += 56
+        $width += 50
     }
-    return [Math]::Max(170, $width + 10)
+    return [Math]::Max(180, $width + 42)
 }
 
 function Set-FormPosition {
     $form.Width = Get-BarWidth $script:Snapshot
+    if ($form.Region) {
+        $form.Region.Dispose()
+        $form.Region = $null
+    }
+
     $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     if ($form.Left -le 0 -or $form.Top -le 0) {
         $form.Left = $screen.Right - $form.Width - 14
@@ -397,7 +486,7 @@ function Set-FormPosition {
     }
 }
 
-function Draw-Battery {
+function Draw-PixelBattery {
     param(
         [System.Drawing.Graphics]$Graphics,
         [int]$X,
@@ -406,85 +495,93 @@ function Draw-Battery {
     )
 
     $remain = [Math]::Max(0, [Math]::Min(100, [double]$Item.Remain))
-    $outer = New-Object System.Drawing.Rectangle($X, $Y, 50, 16)
-    $inner = New-Object System.Drawing.Rectangle($X + 3, $Y + 3, 44, 10)
-    $nub = New-Object System.Drawing.Rectangle($X + 51, $Y + 5, 3, 6)
-
-    $borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(215, 220, 225), 1)
-    $emptyBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(54, 58, 63))
+    $caseBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(242, 244, 246))
+    $shadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(100, 100, 100))
+    $emptyBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(72, 75, 80))
     $fillBrush = New-Object System.Drawing.SolidBrush((Get-ColorForRemain $remain))
-    $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
-    $shadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(15, 15, 15))
-    $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(215, 220, 225))
+    $shineBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(110, 255, 255, 255))
+    $darkText = [System.Drawing.Color]::FromArgb(10, 24, 20)
+    $lightText = [System.Drawing.Color]::FromArgb(250, 250, 250)
 
-    $Graphics.FillRectangle($emptyBrush, $inner)
-    $fillWidth = [int][Math]::Round($inner.Width * ($remain / 100))
+    $bodyRect = New-Object System.Drawing.Rectangle($X + 1, $Y + 1, 39, 18)
+    $capRect = New-Object System.Drawing.Rectangle($X + 39, $Y + 6, 6, 8)
+    $innerRect = New-Object System.Drawing.Rectangle($X + 5, $Y + 5, 31, 10)
+
+    $bodyPath = New-RoundedRectanglePath $bodyRect 5
+    $capPath = New-RoundedRectanglePath $capRect 3
+    $Graphics.FillPath($shadowBrush, $bodyPath)
+    $Graphics.FillPath($caseBrush, $bodyPath)
+    $Graphics.FillPath($caseBrush, $capPath)
+    $Graphics.FillRectangle($emptyBrush, $innerRect)
+
+    $fillWidth = [int][Math]::Round($innerRect.Width * ($remain / 100))
     if ($fillWidth -gt 0) {
-        $Graphics.FillRectangle($fillBrush, (New-Object System.Drawing.Rectangle($inner.X, $inner.Y, $fillWidth, $inner.Height)))
+        $fillRect = New-Object System.Drawing.Rectangle($innerRect.X, $innerRect.Y, $fillWidth, $innerRect.Height)
+        $Graphics.FillRectangle($fillBrush, $fillRect)
+        $Graphics.FillRectangle($shineBrush, $innerRect.X, $innerRect.Y, $fillWidth, 2)
     }
 
-    $Graphics.DrawRectangle($borderPen, $outer)
-    $Graphics.FillRectangle($dimBrush, $nub)
+    $text = [string][Math]::Round($remain)
+    $textWidth = Measure-PixelText $text 2
+    $textX = $X + [Math]::Floor((40 - $textWidth) / 2)
+    $textY = $Y + 7
+    $textColor = if ($fillWidth -ge ($innerRect.Width * 0.62)) { $darkText } else { $lightText }
+    Draw-PixelText $Graphics $text ($textX + 1) ($textY + 1) ([System.Drawing.Color]::FromArgb(70, 0, 0, 0)) 2
+    Draw-PixelText $Graphics $text $textX $textY $textColor 2
 
-    $limitLabel = switch ($Item.Label) {
-        "C5" { "5h" }
-        "CW" { "7d" }
-        "CF" { "top" }
-        "X5" { "5h" }
-        "XW" { "7d" }
-        default { [string]$Item.Label }
-    }
-    $text = "{0} {1}%" -f $limitLabel, [Math]::Round($remain)
-    $size = $Graphics.MeasureString($text, $smallFont)
-    $tx = $X + [Math]::Floor((50 - $size.Width) / 2)
-    $ty = $Y + [Math]::Floor((16 - $size.Height) / 2) - 1
-    $Graphics.DrawString($text, $smallFont, $shadowBrush, $tx + 1, $ty + 1)
-    $Graphics.DrawString($text, $smallFont, $textBrush, $tx, $ty)
+    $bodyPath.Dispose()
+    $capPath.Dispose()
 
-    $borderPen.Dispose()
+    $caseBrush.Dispose()
+    $shadowBrush.Dispose()
     $emptyBrush.Dispose()
     $fillBrush.Dispose()
-    $textBrush.Dispose()
-    $shadowBrush.Dispose()
-    $dimBrush.Dispose()
+    $shineBrush.Dispose()
 
-    return $X + 56
+    return $X + 50
 }
 
 $form.Add_Paint({
     $g = $_.Graphics
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::SingleBitPerPixelGridFit
 
-    $bg = New-Object System.Drawing.SolidBrush($form.BackColor)
-    $g.FillRectangle($bg, 0, 0, $form.Width, $form.Height)
+    $g.Clear($script:TransparentColor)
+    $barY = 5
+    $barHeight = 26
+    $barRect = New-Object System.Drawing.Rectangle(0, $barY, $form.Width, $barHeight)
+    $barPath = New-RoundedRectanglePath $barRect 3
+    $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(168, 170, 173))
+    $barHighlight = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(188, 190, 193))
+    $g.FillPath($bg, $barPath)
+    $g.FillRectangle($barHighlight, 0, $barY, $form.Width, 4)
+    $barPath.Dispose()
     $bg.Dispose()
+    $barHighlight.Dispose()
 
     $items = @($script:Snapshot.Items)
-    $x = 9
+    $x = 42
     $lastGroup = ""
-    $labelBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(238, 238, 238))
-    $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(170, 178, 186))
 
     if ($items.Count -eq 0) {
-        $g.DrawString("Claude/Codex usage not found", $labelFont, $dimBrush, 11, 8)
+        $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(92, 92, 92))
+        $g.DrawString("Claude/Codex usage not found", $labelFont, $dimBrush, 36, 10)
+        $dimBrush.Dispose()
     } else {
         foreach ($item in $items) {
             if ($item.Group -ne $lastGroup) {
-                if ($lastGroup) { $x += 7 }
-                $groupText = if ($item.Group -eq "C") { "Claude" } else { "Codex" }
-                $g.DrawString($groupText, $labelFont, $labelBrush, $x, 7)
-                $x += if ($item.Group -eq "C") { 54 } else { 48 }
+                if ($lastGroup) { $x += 22 }
+                Draw-PixelText $g $item.Group ($x + 1) ($barY + 10) ([System.Drawing.Color]::FromArgb(86, 86, 86)) 2
+                Draw-PixelText $g $item.Group $x ($barY + 9) ([System.Drawing.Color]::White) 2
+                $x += (Measure-PixelText $item.Group 2) + 13
                 $lastGroup = $item.Group
             } else {
-                $x += 6
+                $x += 10
             }
-            $x = Draw-Battery $g $x 9 $item
+            $x = Draw-PixelBattery $g $x ($barY + 3) $item
         }
     }
-
-    $labelBrush.Dispose()
-    $dimBrush.Dispose()
 })
 
 function New-TrayIconBitmap {

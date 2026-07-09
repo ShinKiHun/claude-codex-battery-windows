@@ -47,10 +47,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeCodexBattery.ps1
 
 ## Notes
 
-- `Claude 5h`, `Claude 7d`, and `Claude top` show Claude short, weekly, and
-  scoped top-model weekly limits when present.
-- `Codex 5h` and `Codex 7d` show Codex short and weekly windows.
-- The percent inside each battery is the remaining percent.
+- `C` means Claude and `X` means Codex.
+- Claude batteries are shown as 5-hour, weekly, and scoped top-model weekly
+  limits when present.
+- Codex batteries are shown as 5-hour and weekly windows.
+- The number inside each battery is the remaining percent.
 - Green means 50% or more remains, yellow means under 50%, red means under 20%.
 
 ## License
