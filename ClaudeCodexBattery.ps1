@@ -1,7 +1,10 @@
 param(
     [switch]$Once,
     [switch]$NoFloatingBar,
-    [int]$RefreshSeconds = 120
+    [int]$RefreshSeconds = 60,
+    [string]$PreviewPath,
+    [switch]$PreviewDemo,
+    [switch]$ShowTokenUsage
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -54,6 +57,86 @@ function Get-FirstNumber {
     return $null
 }
 
+function Get-CodexExePath {
+    $localRoot = Join-Path $env:LOCALAPPDATA "OpenAI\Codex\bin"
+    if (Test-Path -LiteralPath $localRoot) {
+        $candidate = Get-ChildItem -LiteralPath $localRoot -Recurse -File -Filter "codex.exe" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+        if ($candidate) { return $candidate.FullName }
+    }
+
+    $command = Get-Command "codex.exe" -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+
+    $command = Get-Command "codex" -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+
+    return $null
+}
+
+function Get-NodeExePath {
+    $command = Get-Command "node.exe" -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+
+    $codexExe = Get-CodexExePath
+    if ($codexExe) {
+        $resourcesDir = Split-Path -Parent $codexExe
+        if ((Split-Path -Leaf $resourcesDir) -ne "resources") {
+            $resourcesDir = Split-Path -Parent $resourcesDir
+        }
+        $bundledNode = Join-Path $resourcesDir "cua_node\bin\node.exe"
+        if (Test-Path -LiteralPath $bundledNode) { return $bundledNode }
+    }
+
+    $codexCommand = Get-Command "codex.exe" -ErrorAction SilentlyContinue
+    if ($codexCommand) {
+        $resourcesDir = Split-Path -Parent $codexCommand.Source
+        $bundledNode = Join-Path $resourcesDir "cua_node\bin\node.exe"
+        if (Test-Path -LiteralPath $bundledNode) { return $bundledNode }
+    }
+
+    $windowsAppsNode = Get-ChildItem -LiteralPath "C:\Program Files\WindowsApps" -Directory -Filter "OpenAI.Codex_*" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        ForEach-Object {
+            $candidate = Join-Path $_.FullName "app\resources\cua_node\bin\node.exe"
+            if (Test-Path -LiteralPath $candidate) { $candidate }
+        } |
+        Select-Object -First 1
+
+    if ($windowsAppsNode) { return $windowsAppsNode }
+    return $null
+}
+
+function Invoke-CodexAppServerRequest {
+    param(
+        [string]$Method,
+        [object]$Params = $null,
+        [int]$TimeoutMs = 6500
+    )
+
+    $nodeExe = Get-NodeExePath
+    $helper = Join-Path $PSScriptRoot "Query-CodexRateLimits.js"
+    if (-not $nodeExe -or -not (Test-Path -LiteralPath $nodeExe) -or -not (Test-Path -LiteralPath $helper)) {
+        return $null
+    }
+
+    try {
+        $lines = & $nodeExe $helper 2>$null
+        foreach ($line in @($lines)) {
+            try {
+                $message = $line | ConvertFrom-Json
+                if ($message.ok -and $message.result) {
+                    return $message.result
+                }
+            } catch {}
+        }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
 function Read-FileLinesShared {
     param([string]$Path)
 
@@ -82,10 +165,11 @@ function New-WindowState {
 
     if ($null -eq $Window) { return $null }
 
-    $used = Get-FirstNumber $Window @("utilization", "percent", "used_percent")
+    $used = Get-FirstNumber $Window @("utilization", "percent", "used_percent", "usedPercent")
     if ($null -eq $used) { $used = 0 }
 
     $resetRaw = Get-Prop $Window "resets_at"
+    if ($null -eq $resetRaw) { $resetRaw = Get-Prop $Window "resetsAt" }
     $resetAt = ConvertTo-UnixTime $resetRaw
     $now = Get-UnixNow
     $stale = $false
@@ -177,7 +261,178 @@ function Get-ClaudeUsage {
     }
 }
 
+function New-SpendLimitState {
+    param(
+        [object]$Limit,
+        [string]$Label
+    )
+
+    if ($null -eq $Limit) { return $null }
+
+    $remain = Get-FirstNumber $Limit @("remainingPercent", "remaining_percent")
+    if ($null -eq $remain) { return $null }
+
+    $resetRaw = Get-Prop $Limit "resetsAt"
+    if ($null -eq $resetRaw) { $resetRaw = Get-Prop $Limit "resets_at" }
+    $resetAt = ConvertTo-UnixTime $resetRaw
+    $usedCredits = Get-Prop $Limit "used"
+    $creditLimit = Get-Prop $Limit "limit"
+
+    return [pscustomobject]@{
+        Label = $Label
+        Used = [double](100 - $remain)
+        Remain = [double]([Math]::Max(0, [Math]::Min(100, $remain)))
+        ResetsAt = $resetAt
+        Stale = $false
+        CreditUsed = if ($null -ne $usedCredits) { [string]$usedCredits } else { $null }
+        CreditLimit = if ($null -ne $creditLimit) { [string]$creditLimit } else { $null }
+    }
+}
+
+function Format-TokenCount {
+    param([object]$Tokens)
+
+    if ($null -eq $Tokens) { return "" }
+    try { $value = [double]$Tokens } catch { return "" }
+
+    $absolute = [Math]::Abs($value)
+    if ($absolute -ge 1000000000) { return "{0:0.0}B" -f ($value / 1000000000) }
+    if ($absolute -ge 1000000) { return "{0:0.0}M" -f ($value / 1000000) }
+    if ($absolute -ge 1000) { return "{0:0.0}K" -f ($value / 1000) }
+    return "{0:0}" -f $value
+}
+
+function New-TokenUsageState {
+    param([object]$TokenUsage)
+
+    if ($null -eq $TokenUsage) { return $null }
+
+    $summary = Get-Prop $TokenUsage "summary"
+    $lifetime = Get-FirstNumber $summary @("lifetimeTokens", "lifetime_tokens")
+    $peakDaily = Get-FirstNumber $summary @("peakDailyTokens", "peak_daily_tokens")
+
+    $rawBuckets = Get-Prop $TokenUsage "dailyUsageBuckets"
+    if ($null -eq $rawBuckets) { $rawBuckets = Get-Prop $TokenUsage "daily_usage_buckets" }
+
+    $buckets = @()
+    foreach ($bucket in @($rawBuckets)) {
+        $dateRaw = Get-Prop $bucket "startDate"
+        if ($null -eq $dateRaw) { $dateRaw = Get-Prop $bucket "start_date" }
+        $tokens = Get-FirstNumber $bucket @("tokens")
+        if ($null -eq $dateRaw -or $null -eq $tokens) { continue }
+
+        try {
+            $date = ([DateTime]::Parse([string]$dateRaw)).Date
+            $buckets += [pscustomobject]@{
+                Date = $date
+                Tokens = [double]$tokens
+            }
+        } catch {}
+    }
+
+    $latest = $null
+    if ($buckets.Count -gt 0) {
+        $latest = $buckets | Sort-Object Date | Select-Object -Last 1
+    }
+
+    $latestTokens = $null
+    $latestDate = $null
+    $last30Tokens = $null
+    if ($latest) {
+        $latestTokens = [double]$latest.Tokens
+        $latestDate = $latest.Date.ToString("yyyy-MM-dd")
+        $cutoff = $latest.Date.AddDays(-29)
+        $sum = ($buckets | Where-Object { $_.Date -ge $cutoff } | Measure-Object -Property Tokens -Sum).Sum
+        if ($null -ne $sum) { $last30Tokens = [double]$sum }
+    }
+
+    $displayTokens = if ($null -ne $latestTokens) { $latestTokens } else { $lifetime }
+    if ($null -eq $displayTokens) { return $null }
+
+    return [pscustomobject]@{
+        Label = "XT"
+        Kind = "Token"
+        DisplayText = (Format-TokenCount $displayTokens)
+        LatestDate = $latestDate
+        LatestTokens = $latestTokens
+        Last30Tokens = $last30Tokens
+        LifetimeTokens = $lifetime
+        PeakDailyTokens = $peakDaily
+        ResetsAt = $null
+        Stale = $false
+    }
+}
+
+function Get-CodexUsageFromAppServer {
+    $result = Invoke-CodexAppServerRequest "snapshot" $null 6500
+    if ($null -eq $result) { return $null }
+
+    $limits = @()
+    $tokenUsage = Get-Prop $result "tokenUsage"
+    $tokenState = New-TokenUsageState $tokenUsage
+    if ($ShowTokenUsage -and $tokenState) { $limits += $tokenState }
+
+    $rateResponse = Get-Prop $result "rateLimits"
+    if ($null -eq $rateResponse) { $rateResponse = $result }
+
+    $rateLimits = Get-Prop $rateResponse "rateLimits"
+    $byLimitId = Get-Prop $rateResponse "rateLimitsByLimitId"
+    if ($byLimitId) {
+        $codexLimit = Get-Prop $byLimitId "codex"
+        if ($codexLimit) { $rateLimits = $codexLimit }
+    }
+    if ($null -eq $rateLimits -and ((Get-Prop $rateResponse "primary") -or (Get-Prop $rateResponse "secondary") -or (Get-Prop $rateResponse "credits"))) {
+        $rateLimits = $rateResponse
+    }
+
+    if ($rateLimits) {
+        $rateLimitCountBefore = $limits.Count
+        $monthly = New-SpendLimitState (Get-Prop $rateLimits "individualLimit") "XM"
+        $primary = New-WindowState (Get-Prop $rateLimits "primary") "X5"
+        $secondary = New-WindowState (Get-Prop $rateLimits "secondary") "XW"
+
+        if ($monthly) { $limits += $monthly }
+        if ($primary) { $limits += $primary }
+        if ($secondary) { $limits += $secondary }
+
+        if (($limits.Count - $rateLimitCountBefore) -eq 0) {
+            $credits = Get-Prop $rateLimits "credits"
+            if ($credits) {
+                $unlimited = [bool](Get-Prop $credits "unlimited")
+                $hasCredits = [bool](Get-Prop $credits "hasCredits")
+                if (-not $hasCredits) { $hasCredits = [bool](Get-Prop $credits "has_credits") }
+                $balance = Get-FirstNumber $credits @("balance")
+                $remain = 0
+                if ($unlimited -or ($hasCredits -and ($null -eq $balance -or $balance -gt 0))) { $remain = 100 }
+                $limits += [pscustomobject]@{
+                    Label = "X"
+                    Used = 100 - $remain
+                    Remain = $remain
+                    ResetsAt = $null
+                    Stale = $false
+                }
+            }
+        }
+    }
+
+    if ($limits.Count -eq 0) { return $null }
+
+    return [pscustomobject]@{
+        Provider = "Codex"
+        Path = "codex app-server account/rateLimits/read + account/usage/read"
+        MeasuredAt = Get-UnixNow
+        LimitId = if ($rateLimits) { [string](Get-Prop $rateLimits "limitId") } else { "" }
+        Plan = if ($rateLimits) { [string](Get-Prop $rateLimits "planType") } else { "" }
+        Limits = $limits
+    }
+}
+
 function Get-CodexUsage {
+    $fromAppServer = Get-CodexUsageFromAppServer
+    if ($fromAppServer -and @($fromAppServer.Limits).Count -gt 0) {
+        return $fromAppServer
+    }
+
     $sessions = Join-Path $HOME ".codex\sessions"
     if (-not (Test-Path -LiteralPath $sessions)) { return $null }
 
@@ -253,14 +508,25 @@ function Get-UsageSnapshot {
     $items = @()
     foreach ($provider in $providers) {
         foreach ($limit in @($provider.Limits)) {
+            $kind = Get-Prop $limit "Kind"
+            if (-not $kind) { $kind = "Percent" }
             $items += [pscustomobject]@{
                 Group = if ($provider.Provider -eq "Claude") { "C" } else { "X" }
                 Label = $limit.Label
-                Remain = [double]$limit.Remain
-                Used = [double]$limit.Used
+                Kind = [string]$kind
+                DisplayText = Get-Prop $limit "DisplayText"
+                Remain = if ($kind -eq "Token") { $null } else { [double]$limit.Remain }
+                Used = if ($kind -eq "Token") { $null } else { [double]$limit.Used }
                 ResetsAt = $limit.ResetsAt
                 Stale = [bool]$limit.Stale
                 Provider = $provider.Provider
+                CreditUsed = Get-Prop $limit "CreditUsed"
+                CreditLimit = Get-Prop $limit "CreditLimit"
+                LatestDate = Get-Prop $limit "LatestDate"
+                LatestTokens = Get-Prop $limit "LatestTokens"
+                Last30Tokens = Get-Prop $limit "Last30Tokens"
+                LifetimeTokens = Get-Prop $limit "LifetimeTokens"
+                PeakDailyTokens = Get-Prop $limit "PeakDailyTokens"
             }
         }
     }
@@ -276,7 +542,8 @@ function Get-ColorForRemain {
     param([double]$Remain)
 
     if ($Remain -lt 20) { return [System.Drawing.Color]::FromArgb(255, 69, 58) }
-    if ($Remain -lt 50) { return [System.Drawing.Color]::FromArgb(255, 204, 0) }
+    if ($Remain -lt 40) { return [System.Drawing.Color]::FromArgb(255, 149, 0) }
+    if ($Remain -lt 60) { return [System.Drawing.Color]::FromArgb(255, 214, 10) }
     return [System.Drawing.Color]::FromArgb(48, 209, 88)
 }
 
@@ -290,15 +557,103 @@ function Get-SnapshotText {
     $now = Get-UnixNow
     $parts = @()
     foreach ($item in @($Snapshot.Items)) {
+        if ($item.Kind -eq "Token") {
+            $date = ""
+            if ($item.LatestDate) { $date = " on " + $item.LatestDate }
+            $parts += ("{0} {1} tokens{2}" -f $item.Label, $item.DisplayText, $date)
+            continue
+        }
+
         $reset = ""
         if ($item.Stale) {
             $reset = " reset ready"
         } elseif ($item.ResetsAt) {
             $reset = " reset " + (Format-Duration ($item.ResetsAt - $now))
         }
-        $parts += ("{0} {1}%{2}" -f $item.Label, [Math]::Round($item.Remain), $reset)
+        $parts += ("{0} {1}% left{2}" -f $item.Label, [Math]::Round($item.Remain), $reset)
     }
     return ($parts -join " | ")
+}
+
+function Get-FriendlyLimitName {
+    param([object]$Item)
+
+    switch ($Item.Label) {
+        "C5" { return "Claude 5h" }
+        "CW" { return "Claude weekly" }
+        "CF" { return "Claude model weekly" }
+        "XT" { return "Codex tokens" }
+        "XM" { return "Codex monthly" }
+        "X5" { return "Codex 5h" }
+        "XW" { return "Codex weekly" }
+        default { return [string]$Item.Label }
+    }
+}
+
+function Get-SnapshotDetailText {
+    param([object]$Snapshot)
+
+    if ($null -eq $Snapshot -or $Snapshot.Items.Count -eq 0) {
+        return "No local Claude/Codex usage data found yet."
+    }
+
+    $now = Get-UnixNow
+    $lines = @(
+        "C = Claude, X = Codex",
+        "Token pills show actual Codex token usage.",
+        "Battery numbers show remaining percent for rate-limit windows.",
+        ""
+    )
+
+    foreach ($item in @($Snapshot.Items)) {
+        if ($item.Kind -eq "Token") {
+            $tokenParts = @()
+            if ($item.LatestDate -and $null -ne $item.LatestTokens) {
+                $tokenParts += ("latest day {0}: {1} tokens" -f $item.LatestDate, (Format-TokenCount $item.LatestTokens))
+            }
+            if ($null -ne $item.Last30Tokens) {
+                $tokenParts += ("last 30d: {0} tokens" -f (Format-TokenCount $item.Last30Tokens))
+            }
+            if ($null -ne $item.LifetimeTokens) {
+                $tokenParts += ("lifetime: {0} tokens" -f (Format-TokenCount $item.LifetimeTokens))
+            }
+            if ($tokenParts.Count -eq 0) {
+                $tokenParts += ($item.DisplayText + " tokens")
+            }
+            $lines += ("{0}: {1}" -f (Get-FriendlyLimitName $item), ($tokenParts -join ", "))
+            continue
+        }
+
+        $reset = ""
+        if ($item.Stale) {
+            $reset = ", reset ready"
+        } elseif ($item.ResetsAt) {
+            $reset = ", resets in " + (Format-Duration ($item.ResetsAt - $now))
+        }
+
+        $creditText = ""
+        if ($item.CreditUsed -and $item.CreditLimit) {
+            $creditText = " - " + $item.CreditUsed + "/" + $item.CreditLimit + " credits"
+        }
+
+        $lines += ("{0}: {1}% left ({2}% used){3}{4}" -f (Get-FriendlyLimitName $item), [Math]::Round($item.Remain), [Math]::Round($item.Used), $creditText, $reset)
+    }
+
+    $lines += ""
+    $lines += "Source: local usage files under this Windows user profile."
+    return ($lines -join [Environment]::NewLine)
+}
+
+function Get-SnapshotMenuText {
+    param([object]$Snapshot)
+
+    if ($null -eq $Snapshot -or $Snapshot.Items.Count -eq 0) {
+        return "No local usage data found"
+    }
+
+    $text = Get-SnapshotText $Snapshot
+    if ($text.Length -gt 95) { $text = $text.Substring(0, 95) + "..." }
+    return $text
 }
 
 function Write-SnapshotOnce {
@@ -312,6 +667,13 @@ function Write-SnapshotOnce {
             continue
         }
         foreach ($limit in @($provider.Limits)) {
+            if ((Get-Prop $limit "Kind") -eq "Token") {
+                $date = Get-Prop $limit "LatestDate"
+                $dateText = if ($date) { " on " + $date } else { "" }
+                Write-Output ("  {0}: {1} tokens{2}" -f $limit.Label, (Get-Prop $limit "DisplayText"), $dateText)
+                continue
+            }
+
             $reset = ""
             if ($limit.Stale) {
                 $reset = " reset ready"
@@ -363,8 +725,9 @@ function New-RoundedRectanglePath {
         [int]$Radius
     )
 
+    $Radius = [Math]::Max(1, [Math]::Min($Radius, [Math]::Floor([Math]::Min($Rectangle.Width, $Rectangle.Height) / 2)))
     $diameter = $Radius * 2
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
     $path.AddArc($Rectangle.X, $Rectangle.Y, $diameter, $diameter, 180, 90)
     $path.AddArc($Rectangle.Right - $diameter, $Rectangle.Y, $diameter, $diameter, 270, 90)
     $path.AddArc($Rectangle.Right - $diameter, $Rectangle.Bottom - $diameter, $diameter, $diameter, 0, 90)
@@ -377,11 +740,10 @@ $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.ShowInTaskbar = $false
 $form.TopMost = $true
-$form.BackColor = $script:TransparentColor
-$form.TransparencyKey = $script:TransparentColor
+$form.BackColor = [System.Drawing.Color]::FromArgb(168, 170, 173)
 $form.ForeColor = [System.Drawing.Color]::White
 $form.DoubleBuffered = $true
-$form.Height = 36
+$form.Height = 32
 $form.Opacity = 1.0
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 
@@ -400,6 +762,31 @@ $form.Add_MouseMove({
     }
 })
 $form.Add_MouseUp({ $script:Drag = $false })
+
+$pictureBox = New-Object System.Windows.Forms.PictureBox
+$pictureBox.Dock = [System.Windows.Forms.DockStyle]::Fill
+$pictureBox.BackColor = $form.BackColor
+$pictureBox.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Normal
+$pictureBox.Add_MouseDown({
+    if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        $script:Drag = $true
+        $script:DragStart = $_.Location
+    }
+})
+$pictureBox.Add_MouseMove({
+    if ($script:Drag) {
+        $form.Left += $_.X - $script:DragStart.X
+        $form.Top += $_.Y - $script:DragStart.Y
+    }
+})
+$pictureBox.Add_MouseUp({ $script:Drag = $false })
+$form.Controls.Add($pictureBox)
+
+$toolTip = New-Object System.Windows.Forms.ToolTip
+$toolTip.InitialDelay = 250
+$toolTip.ReshowDelay = 100
+$toolTip.AutoPopDelay = 12000
+$toolTip.ShowAlways = $true
 
 function Measure-PixelText {
     param(
@@ -431,7 +818,7 @@ function Draw-PixelText {
         [int]$Scale = 2
     )
 
-    $brush = New-Object System.Drawing.SolidBrush($Color)
+    $brush = [System.Drawing.SolidBrush]::new($Color)
     $cx = $X
     foreach ($ch in $Text.ToCharArray()) {
         $glyph = $script:PixelGlyphs[[string]$ch]
@@ -451,33 +838,46 @@ function Draw-PixelText {
     $brush.Dispose()
 }
 
+function Get-TokenPillWidth {
+    param([object]$Item)
+
+    $text = [string](Get-Prop $Item "DisplayText")
+    if (-not $text) { $text = "0" }
+    return [Math]::Max(60, [Math]::Min(92, 20 + ($text.Length * 8)))
+}
+
 function Get-BarWidth {
     param([object]$Snapshot)
 
     $items = @($Snapshot.Items)
     if ($items.Count -eq 0) { return 230 }
 
-    $width = 42
+    $width = 30
     $lastGroup = ""
     foreach ($item in $items) {
         if ($item.Group -ne $lastGroup) {
-            if ($lastGroup) { $width += 22 }
-            $width += (Measure-PixelText $item.Group 2) + 13
+            if ($lastGroup) { $width += 20 }
+            $width += (Measure-PixelText $item.Group 4) + 12
             $lastGroup = $item.Group
         } else {
-            $width += 10
+            $width += 8
         }
-        $width += 50
+        if ($item.Kind -eq "Token") {
+            $width += Get-TokenPillWidth $item
+        } else {
+            $width += 54
+        }
     }
-    return [Math]::Max(180, $width + 42)
+    return [Math]::Max(160, $width + 30)
 }
 
 function Set-FormPosition {
     $form.Width = Get-BarWidth $script:Snapshot
-    if ($form.Region) {
-        $form.Region.Dispose()
-        $form.Region = $null
-    }
+    $regionPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new(0, 0, $form.Width, $form.Height)) 4
+    $oldRegion = $form.Region
+    $form.Region = [System.Drawing.Region]::new($regionPath)
+    if ($oldRegion) { $oldRegion.Dispose() }
+    $regionPath.Dispose()
 
     $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     if ($form.Left -le 0 -or $form.Top -le 0) {
@@ -495,118 +895,213 @@ function Draw-PixelBattery {
     )
 
     $remain = [Math]::Max(0, [Math]::Min(100, [double]$Item.Remain))
-    $caseBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(242, 244, 246))
-    $shadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(100, 100, 100))
-    $emptyBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(72, 75, 80))
-    $fillBrush = New-Object System.Drawing.SolidBrush((Get-ColorForRemain $remain))
-    $shineBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(110, 255, 255, 255))
-    $darkText = [System.Drawing.Color]::FromArgb(10, 24, 20)
-    $lightText = [System.Drawing.Color]::FromArgb(250, 250, 250)
+    $emptyColor = [System.Drawing.Color]::FromArgb(218, 222, 226)
+    $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(88, 92, 98))
+    $caseBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(244, 246, 248))
+    $edgeBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(196, 201, 207))
+    $emptyBrush = [System.Drawing.SolidBrush]::new($emptyColor)
+    $fillBrush = [System.Drawing.SolidBrush]::new((Get-ColorForRemain $remain))
+    $shineBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(100, 255, 255, 255))
+    $outlinePen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(135, 141, 148), 1)
+    $slotPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(154, 160, 166), 1)
+    $textColor = [System.Drawing.Color]::FromArgb(15, 29, 28)
+    $textLift = [System.Drawing.Color]::FromArgb(170, 255, 255, 255)
 
-    $bodyRect = New-Object System.Drawing.Rectangle($X + 1, $Y + 1, 39, 18)
-    $capRect = New-Object System.Drawing.Rectangle($X + 39, $Y + 6, 6, 8)
-    $innerRect = New-Object System.Drawing.Rectangle($X + 5, $Y + 5, 31, 10)
-
-    $bodyPath = New-RoundedRectanglePath $bodyRect 5
-    $capPath = New-RoundedRectanglePath $capRect 3
-    $Graphics.FillPath($shadowBrush, $bodyPath)
+    $shadowPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X + 2, $Y + 2, 43, 22)) 7
+    $capShadowPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X + 43, $Y + 9, 7, 8)) 3
+    $bodyPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X, $Y, 43, 22)) 7
+    $capPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X + 41, $Y + 7, 8, 8)) 3
+    $Graphics.FillPath($shadowBrush, $shadowPath)
+    $Graphics.FillPath($shadowBrush, $capShadowPath)
     $Graphics.FillPath($caseBrush, $bodyPath)
     $Graphics.FillPath($caseBrush, $capPath)
-    $Graphics.FillRectangle($emptyBrush, $innerRect)
+    $Graphics.DrawPath($outlinePen, $bodyPath)
+    $Graphics.DrawPath($outlinePen, $capPath)
+    $Graphics.FillRectangle($edgeBrush, $X + 41, $Y + 8, 2, 6)
+    $Graphics.FillRectangle($edgeBrush, $X + 47, $Y + 9, 1, 4)
+
+    $innerRect = [System.Drawing.Rectangle]::new($X + 5, $Y + 5, 32, 12)
+    $innerPath = New-RoundedRectanglePath $innerRect 4
+    $Graphics.FillPath($emptyBrush, $innerPath)
 
     $fillWidth = [int][Math]::Round($innerRect.Width * ($remain / 100))
     if ($fillWidth -gt 0) {
-        $fillRect = New-Object System.Drawing.Rectangle($innerRect.X, $innerRect.Y, $fillWidth, $innerRect.Height)
+        $Graphics.SetClip($innerPath)
+        $fillRect = [System.Drawing.Rectangle]::new($innerRect.X, $innerRect.Y, $fillWidth, $innerRect.Height)
         $Graphics.FillRectangle($fillBrush, $fillRect)
-        $Graphics.FillRectangle($shineBrush, $innerRect.X, $innerRect.Y, $fillWidth, 2)
+        $Graphics.FillRectangle($shineBrush, $innerRect.X, $innerRect.Y, $fillWidth, 3)
+        $Graphics.ResetClip()
+    } elseif ($remain -lt 20) {
+        $Graphics.SetClip($innerPath)
+        $Graphics.FillRectangle($fillBrush, $innerRect.X, $innerRect.Y, 3, $innerRect.Height)
+        $Graphics.ResetClip()
     }
+    $Graphics.DrawPath($slotPen, $innerPath)
 
     $text = [string][Math]::Round($remain)
     $textWidth = Measure-PixelText $text 2
-    $textX = $X + [Math]::Floor((40 - $textWidth) / 2)
-    $textY = $Y + 7
-    $textColor = if ($fillWidth -ge ($innerRect.Width * 0.62)) { $darkText } else { $lightText }
-    Draw-PixelText $Graphics $text ($textX + 1) ($textY + 1) ([System.Drawing.Color]::FromArgb(70, 0, 0, 0)) 2
+    $textX = $X + [Math]::Floor((43 - $textWidth) / 2)
+    $textY = $Y + 8
+    Draw-PixelText $Graphics $text ($textX + 1) ($textY + 1) $textLift 2
     Draw-PixelText $Graphics $text $textX $textY $textColor 2
 
+    $shadowPath.Dispose()
+    $capShadowPath.Dispose()
     $bodyPath.Dispose()
     $capPath.Dispose()
-
-    $caseBrush.Dispose()
+    $innerPath.Dispose()
     $shadowBrush.Dispose()
+    $caseBrush.Dispose()
+    $edgeBrush.Dispose()
     $emptyBrush.Dispose()
     $fillBrush.Dispose()
     $shineBrush.Dispose()
+    $outlinePen.Dispose()
+    $slotPen.Dispose()
 
-    return $X + 50
+    return $X + 54
 }
 
-$form.Add_Paint({
-    $g = $_.Graphics
+function Draw-TokenPill {
+    param(
+        [System.Drawing.Graphics]$Graphics,
+        [int]$X,
+        [int]$Y,
+        [object]$Item
+    )
+
+    $text = [string](Get-Prop $Item "DisplayText")
+    if (-not $text) { $text = "0" }
+    $pillWidth = Get-TokenPillWidth $Item
+
+    $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(88, 92, 98))
+    $caseBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(244, 246, 248))
+    $emptyBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(218, 222, 226))
+    $accentBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(10, 132, 255))
+    $shineBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(110, 255, 255, 255))
+    $textBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(15, 29, 28))
+    $textLiftBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(180, 255, 255, 255))
+    $outlinePen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(135, 141, 148), 1)
+    $slotPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(154, 160, 166), 1)
+
+    $shadowPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X + 2, $Y + 2, $pillWidth, 22)) 7
+    $bodyPath = New-RoundedRectanglePath ([System.Drawing.Rectangle]::new($X, $Y, $pillWidth, 22)) 7
+    $Graphics.FillPath($shadowBrush, $shadowPath)
+    $Graphics.FillPath($caseBrush, $bodyPath)
+    $Graphics.DrawPath($outlinePen, $bodyPath)
+
+    $innerRect = [System.Drawing.Rectangle]::new($X + 5, $Y + 5, $pillWidth - 10, 12)
+    $innerPath = New-RoundedRectanglePath $innerRect 4
+    $Graphics.FillPath($emptyBrush, $innerPath)
+    $Graphics.SetClip($innerPath)
+    $Graphics.FillRectangle($accentBrush, $innerRect.X, $innerRect.Y, [Math]::Min(8, $innerRect.Width), $innerRect.Height)
+    $Graphics.FillRectangle($shineBrush, $innerRect.X, $innerRect.Y, $innerRect.Width, 3)
+    $Graphics.ResetClip()
+    $Graphics.DrawPath($slotPen, $innerPath)
+
+    $format = [System.Drawing.StringFormat]::new()
+    $format.Alignment = [System.Drawing.StringAlignment]::Center
+    $format.LineAlignment = [System.Drawing.StringAlignment]::Center
+    $textRect = [System.Drawing.RectangleF]::new($X + 8, $Y + 3, $pillWidth - 11, 17)
+    $liftRect = [System.Drawing.RectangleF]::new($textRect.X + 1, $textRect.Y + 1, $textRect.Width, $textRect.Height)
+    $Graphics.DrawString($text, $smallFont, $textLiftBrush, $liftRect, $format)
+    $Graphics.DrawString($text, $smallFont, $textBrush, $textRect, $format)
+
+    $format.Dispose()
+    $shadowPath.Dispose()
+    $bodyPath.Dispose()
+    $innerPath.Dispose()
+    $shadowBrush.Dispose()
+    $caseBrush.Dispose()
+    $emptyBrush.Dispose()
+    $accentBrush.Dispose()
+    $shineBrush.Dispose()
+    $textBrush.Dispose()
+    $textLiftBrush.Dispose()
+    $outlinePen.Dispose()
+    $slotPen.Dispose()
+
+    return $X + $pillWidth
+}
+
+function New-HudBitmap {
+    param([object]$Snapshot)
+
+    $width = Get-BarWidth $Snapshot
+    $height = 32
+    $bmp = [System.Drawing.Bitmap]::new($width, $height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::SingleBitPerPixelGridFit
 
-    $g.Clear($script:TransparentColor)
-    $barY = 5
-    $barHeight = 26
-    $barRect = New-Object System.Drawing.Rectangle(0, $barY, $form.Width, $barHeight)
-    $barPath = New-RoundedRectanglePath $barRect 3
-    $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(168, 170, 173))
-    $barHighlight = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(188, 190, 193))
-    $g.FillPath($bg, $barPath)
-    $g.FillRectangle($barHighlight, 0, $barY, $form.Width, 4)
-    $barPath.Dispose()
+    $barY = 0
+    $g.Clear([System.Drawing.Color]::FromArgb(168, 170, 173))
+    $bg = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(168, 170, 173))
+    $barHighlight = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(188, 190, 193))
+    $barShadow = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(120, 124, 130))
+    $g.FillRectangle($bg, 0, 0, $width, $height)
+    $g.FillRectangle($barHighlight, 0, $barY, $width, 4)
+    $g.FillRectangle($barShadow, 0, $height - 3, $width, 3)
     $bg.Dispose()
     $barHighlight.Dispose()
+    $barShadow.Dispose()
 
-    $items = @($script:Snapshot.Items)
-    $x = 42
+    $items = @($Snapshot.Items)
+    $x = 30
     $lastGroup = ""
 
     if ($items.Count -eq 0) {
-        $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(92, 92, 92))
+        $dimBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(92, 92, 92))
         $g.DrawString("Claude/Codex usage not found", $labelFont, $dimBrush, 36, 10)
         $dimBrush.Dispose()
     } else {
         foreach ($item in $items) {
             if ($item.Group -ne $lastGroup) {
-                if ($lastGroup) { $x += 22 }
-                Draw-PixelText $g $item.Group ($x + 1) ($barY + 10) ([System.Drawing.Color]::FromArgb(86, 86, 86)) 2
-                Draw-PixelText $g $item.Group $x ($barY + 9) ([System.Drawing.Color]::White) 2
-                $x += (Measure-PixelText $item.Group 2) + 13
+                if ($lastGroup) { $x += 20 }
+                Draw-PixelText $g $item.Group ($x + 1) 8 ([System.Drawing.Color]::FromArgb(86, 86, 86)) 4
+                Draw-PixelText $g $item.Group $x 7 ([System.Drawing.Color]::White) 4
+                $x += (Measure-PixelText $item.Group 4) + 12
                 $lastGroup = $item.Group
             } else {
-                $x += 10
+                $x += 8
             }
-            $x = Draw-PixelBattery $g $x ($barY + 3) $item
+            if ($item.Kind -eq "Token") {
+                $x = Draw-TokenPill $g $x 6 $item
+            } else {
+                $x = Draw-PixelBattery $g $x 6 $item
+            }
         }
     }
-})
+
+    $g.Dispose()
+    return $bmp
+}
 
 function New-TrayIconBitmap {
     param([object]$Snapshot)
 
-    $bmp = New-Object System.Drawing.Bitmap(32, 32)
+    $bmp = [System.Drawing.Bitmap]::new(32, 32)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.Clear([System.Drawing.Color]::Transparent)
 
     $items = @($Snapshot.Items)
     $minRemain = 100
-    if ($items.Count -gt 0) {
-        $minRemain = ($items | Measure-Object -Property Remain -Minimum).Minimum
+    $percentItems = @($items | Where-Object { $_.Kind -ne "Token" })
+    if ($percentItems.Count -gt 0) {
+        $minRemain = ($percentItems | Measure-Object -Property Remain -Minimum).Minimum
     }
 
-    $brush = New-Object System.Drawing.SolidBrush((Get-ColorForRemain $minRemain))
-    $border = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(250, 250, 250), 2)
-    $rect = New-Object System.Drawing.Rectangle(4, 7, 22, 16)
-    $nub = New-Object System.Drawing.Rectangle(26, 12, 3, 6)
+    $brush = [System.Drawing.SolidBrush]::new((Get-ColorForRemain $minRemain))
+    $border = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(250, 250, 250), 2)
+    $rect = [System.Drawing.Rectangle]::new(4, 7, 22, 16)
+    $nub = [System.Drawing.Rectangle]::new(26, 12, 3, 6)
     $g.DrawRectangle($border, $rect)
     $g.FillRectangle($brush, $nub)
     $fill = [int][Math]::Round(18 * ($minRemain / 100))
     if ($fill -gt 0) {
-        $g.FillRectangle($brush, (New-Object System.Drawing.Rectangle(6, 9, $fill, 12)))
+        $g.FillRectangle($brush, ([System.Drawing.Rectangle]::new(6, 9, $fill, 12)))
     }
 
     $g.Dispose()
@@ -615,7 +1110,31 @@ function New-TrayIconBitmap {
     return $bmp
 }
 
+if ($PreviewPath) {
+    $previewSnapshot = if ($PreviewDemo) {
+        [pscustomobject]@{
+            Providers = @()
+            Items = @(
+                [pscustomobject]@{ Group = "X"; Label = "XM"; Kind = "Percent"; Remain = 86; Used = 14; ResetsAt = $null; Stale = $false; Provider = "Demo" },
+                [pscustomobject]@{ Group = "X"; Label = "X5"; Kind = "Percent"; Remain = 0; Used = 100; ResetsAt = $null; Stale = $false; Provider = "Demo" },
+                [pscustomobject]@{ Group = "X"; Label = "XW"; Kind = "Percent"; Remain = 45; Used = 55; ResetsAt = $null; Stale = $false; Provider = "Demo" }
+            )
+            CreatedAt = Get-UnixNow
+        }
+    } else {
+        Get-UsageSnapshot
+    }
+    $previewBitmap = New-HudBitmap $previewSnapshot
+    $previewBitmap.Save($PreviewPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $previewBitmap.Dispose()
+    Write-Output ("Saved preview: " + $PreviewPath)
+    exit 0
+}
+
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
+$detailsItem = $menu.Items.Add("Usage details")
+$detailsItem.Enabled = $false
+$menu.Items.Add("-") | Out-Null
 $refreshItem = $menu.Items.Add("Refresh now")
 $toggleItem = $menu.Items.Add("Hide floating bar")
 $menu.Items.Add("-") | Out-Null
@@ -628,15 +1147,25 @@ $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Text = "Claude/Codex Usage Battery"
 $notify.Visible = $true
 $notify.ContextMenuStrip = $menu
+$form.ContextMenuStrip = $menu
+$pictureBox.ContextMenuStrip = $menu
 
 function Update-Ui {
     $script:Snapshot = Get-UsageSnapshot
     Set-FormPosition
-    $form.Invalidate()
+    $newImage = New-HudBitmap $script:Snapshot
+    $oldImage = $pictureBox.Image
+    $pictureBox.Image = $newImage
+    if ($oldImage) { $oldImage.Dispose() }
 
     $text = Get-SnapshotText $script:Snapshot
     if ($text.Length -gt 60) { $text = $text.Substring(0, 60) + "..." }
     $notify.Text = $text
+    $detailsItem.Text = Get-SnapshotMenuText $script:Snapshot
+
+    $detailText = Get-SnapshotDetailText $script:Snapshot
+    $toolTip.SetToolTip($form, $detailText)
+    $toolTip.SetToolTip($pictureBox, $detailText)
 
     $bmp = New-TrayIconBitmap $script:Snapshot
     $oldIcon = $notify.Icon
