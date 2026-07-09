@@ -348,7 +348,7 @@ $form.TopMost = $true
 $form.BackColor = [System.Drawing.Color]::FromArgb(30, 32, 35)
 $form.ForeColor = [System.Drawing.Color]::White
 $form.DoubleBuffered = $true
-$form.Height = 36
+$form.Height = 34
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 
 $script:Drag = $false
@@ -373,17 +373,17 @@ function Get-BarWidth {
     $items = @($Snapshot.Items)
     if ($items.Count -eq 0) { return 250 }
 
-    $width = 18
+    $width = 12
     $lastGroup = ""
     foreach ($item in $items) {
         if ($item.Group -ne $lastGroup) {
             if ($lastGroup) { $width += 10 }
-            $width += 18
+            $width += if ($item.Group -eq "C") { 54 } else { 48 }
             $lastGroup = $item.Group
         } else {
-            $width += 5
+            $width += 6
         }
-        $width += 38
+        $width += 56
     }
     return [Math]::Max(170, $width + 10)
 }
@@ -406,14 +406,15 @@ function Draw-Battery {
     )
 
     $remain = [Math]::Max(0, [Math]::Min(100, [double]$Item.Remain))
-    $outer = New-Object System.Drawing.Rectangle($X, $Y, 32, 15)
-    $inner = New-Object System.Drawing.Rectangle($X + 3, $Y + 3, 26, 9)
-    $nub = New-Object System.Drawing.Rectangle($X + 33, $Y + 5, 3, 5)
+    $outer = New-Object System.Drawing.Rectangle($X, $Y, 50, 16)
+    $inner = New-Object System.Drawing.Rectangle($X + 3, $Y + 3, 44, 10)
+    $nub = New-Object System.Drawing.Rectangle($X + 51, $Y + 5, 3, 6)
 
     $borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(215, 220, 225), 1)
     $emptyBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(54, 58, 63))
     $fillBrush = New-Object System.Drawing.SolidBrush((Get-ColorForRemain $remain))
-    $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(24, 24, 24))
+    $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+    $shadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(15, 15, 15))
     $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(215, 220, 225))
 
     $Graphics.FillRectangle($emptyBrush, $inner)
@@ -425,20 +426,29 @@ function Draw-Battery {
     $Graphics.DrawRectangle($borderPen, $outer)
     $Graphics.FillRectangle($dimBrush, $nub)
 
-    $text = [string][Math]::Round($remain)
-    if ($text.Length -gt 2) { $text = "99" }
+    $limitLabel = switch ($Item.Label) {
+        "C5" { "5h" }
+        "CW" { "7d" }
+        "CF" { "top" }
+        "X5" { "5h" }
+        "XW" { "7d" }
+        default { [string]$Item.Label }
+    }
+    $text = "{0} {1}%" -f $limitLabel, [Math]::Round($remain)
     $size = $Graphics.MeasureString($text, $smallFont)
-    $tx = $X + [Math]::Floor((32 - $size.Width) / 2)
-    $ty = $Y + [Math]::Floor((15 - $size.Height) / 2) - 1
+    $tx = $X + [Math]::Floor((50 - $size.Width) / 2)
+    $ty = $Y + [Math]::Floor((16 - $size.Height) / 2) - 1
+    $Graphics.DrawString($text, $smallFont, $shadowBrush, $tx + 1, $ty + 1)
     $Graphics.DrawString($text, $smallFont, $textBrush, $tx, $ty)
 
     $borderPen.Dispose()
     $emptyBrush.Dispose()
     $fillBrush.Dispose()
     $textBrush.Dispose()
+    $shadowBrush.Dispose()
     $dimBrush.Dispose()
 
-    return $X + 38
+    return $X + 56
 }
 
 $form.Add_Paint({
@@ -462,13 +472,14 @@ $form.Add_Paint({
         foreach ($item in $items) {
             if ($item.Group -ne $lastGroup) {
                 if ($lastGroup) { $x += 7 }
-                $g.DrawString($item.Group, $labelFont, $labelBrush, $x, 8)
-                $x += 18
+                $groupText = if ($item.Group -eq "C") { "Claude" } else { "Codex" }
+                $g.DrawString($groupText, $labelFont, $labelBrush, $x, 7)
+                $x += if ($item.Group -eq "C") { 54 } else { 48 }
                 $lastGroup = $item.Group
             } else {
-                $x += 4
+                $x += 6
             }
-            $x = Draw-Battery $g $x 10 $item
+            $x = Draw-Battery $g $x 9 $item
         }
     }
 
