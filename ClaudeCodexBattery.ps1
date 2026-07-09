@@ -304,9 +304,9 @@ function Invoke-ClaudeRefresh {
 }
 
 function Save-ClaudeCache {
-    param([string]$Path, [string]$Email, [object]$Data, [int64]$At)
+    param([string]$Path, [string]$Email, [object]$Data, [int64]$At, [string]$Token = $null)
     try {
-        ([pscustomobject]@{ fetchedAt = $At; email = $Email; data = $Data } | ConvertTo-Json -Depth 12 -Compress) |
+        ([pscustomobject]@{ fetchedAt = $At; email = $Email; token = $Token; data = $Data } | ConvertTo-Json -Depth 12 -Compress) |
             Set-Content -LiteralPath $Path -Encoding UTF8
     } catch {}
 }
@@ -387,9 +387,44 @@ function Get-LiveClaudeCredentials {
         $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         return [pscustomobject]@{
             Token = [string]$cred.accessToken
+            RefreshToken = [string]$cred.refreshToken
+            ExpiresAt = $cred.expiresAt
+            SubscriptionType = [string]$cred.subscriptionType
             Expired = ($expMs -gt 0 -and $expMs -lt ($nowMs + 60000))
         }
     } catch { return $null }
+}
+
+# Persists the given account (the tokens Claude Code already holds) as a snapshot
+# so it keeps showing on the HUD after you log out or switch the CLI to another
+# account. This only COPIES the current tokens; it never calls the refresh
+# endpoint, so it cannot disturb the CLI login. Mirrors Save-ClaudeAccount.ps1.
+function Save-ClaudeSnapshot {
+    param([string]$Email, [string]$AccessToken, [string]$RefreshToken, $ExpiresAt, [string]$SubscriptionType)
+    if (-not $Email -or -not $RefreshToken) { return }
+    $safe = ($Email -replace '[^a-zA-Z0-9._-]', '_')
+    if (-not $safe) { return }
+    $file = Join-Path (Get-ClaudeAccountsDir) ($safe + ".json")
+
+    $savedAt = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (Test-Path -LiteralPath $file) {
+        try {
+            $existing = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+            $s = Get-Prop $existing "savedAt"
+            if ($s) { $savedAt = [int64]$s }
+        } catch {}
+    }
+
+    $acc = [pscustomobject]@{
+        email            = $Email
+        accessToken      = $AccessToken
+        refreshToken     = $RefreshToken
+        expiresAt        = $ExpiresAt
+        subscriptionType = $SubscriptionType
+        savedAt          = $savedAt
+        autoSaved        = $true
+    }
+    try { ($acc | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $file -Encoding UTF8 } catch {}
 }
 
 # Builds one Claude provider per account: the live (logged-in) account plus every
@@ -407,10 +442,17 @@ function Get-ClaudeProviders {
     if ($live -and -not $live.Expired) {
         $usage = Invoke-ClaudeApiGet $live.Token $script:ClaudeUsageUrl
         if ($usage) {
-            $email = Get-ClaudeProfileEmail $live.Token
-            if (-not $email) { $c = Read-ClaudeCache $liveCache; if ($c) { $email = [string](Get-Prop $c "email") } }
+            # Resolve the email via the profile API only when the token changed;
+            # otherwise reuse the cached email to spare the rate limit.
+            $lc = Read-ClaudeCache $liveCache
+            $email = $null
+            if ($lc -and ([string](Get-Prop $lc "token") -eq $live.Token)) { $email = [string](Get-Prop $lc "email") }
+            if (-not $email) { $email = Get-ClaudeProfileEmail $live.Token }
+            if (-not $email -and $lc) { $email = [string](Get-Prop $lc "email") }
             $now = Get-UnixNow
-            Save-ClaudeCache $liveCache $email $usage $now
+            Save-ClaudeCache $liveCache $email $usage $now $live.Token
+            # Auto-register the logged-in account so it survives logout/switch.
+            Save-ClaudeSnapshot $email $live.Token $live.RefreshToken $live.ExpiresAt $live.SubscriptionType
             $liveProv = ConvertFrom-ClaudeUsageJson $usage (Get-EmailLabel $email) $now $false
             $liveEmail = $email
         }

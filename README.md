@@ -30,26 +30,36 @@ ever copied by hand or written back to disk.
 
 Claude Code stores only the **one** account you are currently logged in to
 (`~/.claude/.credentials.json`), and that login is global — it is the same in
-every folder. To show a second (or third) account on the HUD at the same time,
-capture each extra account once:
+every folder. This tool still shows as many accounts as you like, side by side.
 
-```powershell
-# 1. Log the extra account in to Claude Code
-claude        # then run  /login  and pick the account
+**It happens automatically.** While the HUD is running, just log each account in
+to Claude Code once:
 
-# 2. Capture it (reads the token Claude Code just stored, no manual copying)
-.\Save-ClaudeAccount.ps1
-
-# 3. Switch Claude Code back to your main account
-claude        # /login  ->  main account
+```
+claude        # /login  ->  account A
+claude        # /login  ->  account B
+...
 ```
 
-Each account is saved under `%LOCALAPPDATA%\ClaudeCodexBattery\accounts\` and is
-labeled on the HUD by its email prefix (e.g. `claude.jhlee`). The account that is
-currently logged in to the CLI is read live and never refreshed by this tool; the
-other saved accounts are kept alive in the background using their own refresh
-tokens (valid ~30 days and auto-rotated on each poll, so the widget only needs to
-run once a month to keep them fresh). Repeat for as many accounts as you like.
+Within one refresh cycle the HUD notices the logged-in account and saves a copy
+of the token Claude Code already stored (under
+`%LOCALAPPDATA%\ClaudeCodexBattery\accounts\`). From then on that account keeps
+showing even after you log out or switch away — no manual step, no token copying.
+
+Each account is labeled on the HUD by its email prefix (e.g. `claude.jhlee`). The
+account currently logged in to the CLI is read live and never refreshed by this
+tool; the others are kept alive in the background with their own refresh tokens
+(valid ~30 days, auto-rotated on each poll, so the HUD only needs to run once a
+month to keep them fresh). Duplicates are removed by email, so the active account
+never shows twice.
+
+If you prefer to register an account explicitly (for example without waiting for a
+refresh cycle), run `Save-ClaudeAccount.ps1` while it is logged in — it does the
+same capture on demand.
+
+> Note: because the background accounts share the same refresh tokens Claude Code
+> uses, in the rare event a provider rotates a token you may occasionally need to
+> `/login` an account again — the HUD then re-captures it automatically.
 
 ## Run
 
