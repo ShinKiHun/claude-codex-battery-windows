@@ -204,61 +204,139 @@ function Format-Duration {
     return "{0}m" -f $mins
 }
 
-function Get-ClaudeUsage {
-    $path = Join-Path $HOME ".claude\MEMORY\STATE\usage-cache.json"
+function Get-ClaudeCachePath {
+    $dir = Join-Path $env:LOCALAPPDATA "ClaudeCodexBattery"
+    if (-not (Test-Path -LiteralPath $dir)) {
+        try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch {}
+    }
+    return (Join-Path $dir "claude-usage.json")
+}
+
+# Reads the OAuth access token that Claude Code stores locally. Read-only: we
+# never write this file, so we can't invalidate the CLI's login. The token is
+# short-lived (a few hours) and refreshed automatically whenever Claude Code
+# runs, so an expired token just means we fall back to the last cached snapshot.
+function Get-ClaudeOAuthToken {
+    $path = Join-Path $HOME ".claude\.credentials.json"
     if (-not (Test-Path -LiteralPath $path)) { return $null }
-
     try {
-        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-        $file = Get-Item -LiteralPath $path
+        $cred = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).claudeAiOauth
+        if ($null -eq $cred -or -not $cred.accessToken) { return $null }
+        $expMs = [double]($cred.expiresAt)
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        # 60s skew guard; treat near-expiry as expired so we don't fire a doomed call.
+        $expired = ($expMs -gt 0 -and $expMs -lt ($nowMs + 60000))
+        return [pscustomobject]@{ Token = [string]$cred.accessToken; Expired = $expired }
+    } catch {
+        return $null
+    }
+}
 
-        $limits = @()
-        $five = New-WindowState (Get-Prop $json "five_hour") "C5"
-        $week = New-WindowState (Get-Prop $json "seven_day") "CW"
-        if ($five) { $limits += $five }
-        if ($week) { $limits += $week }
+# Calls the same endpoint Claude Code's /usage screen uses. Returns server-side,
+# account-wide utilization (reflects all devices + claude.ai), not local logs.
+function Invoke-ClaudeUsageApi {
+    param([string]$Token)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = `
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    try {
+        return Invoke-RestMethod -Method Get `
+            -Uri "https://api.anthropic.com/api/oauth/usage" `
+            -Headers @{
+                "Authorization"  = "Bearer $Token"
+                "anthropic-beta" = "oauth-2025-04-20"
+                "User-Agent"     = "claude-codex-battery-windows"
+            } `
+            -TimeoutSec 12 -ErrorAction Stop
+    } catch {
+        return $null
+    }
+}
 
-        $fable = $null
-        $rawLimits = Get-Prop $json "limits"
-        if ($rawLimits) {
-            foreach ($limit in $rawLimits) {
-                $group = Get-Prop $limit "group"
-                $scope = Get-Prop $limit "scope"
-                $model = Get-Prop $scope "model"
-                $display = Get-Prop $model "display_name"
+# Converts a /api/oauth/usage payload (live or cached) into battery limit states.
+# The shape here is identical to what the old usage-cache.json parser expected,
+# which is why the field names below (five_hour, seven_day, limits[].group/scope)
+# are unchanged from the original file-based implementation.
+function ConvertFrom-ClaudeUsageJson {
+    param([object]$Json, [int64]$MeasuredAt, [bool]$Stale)
 
-                if ($group -eq "weekly" -and $display) {
-                    $used = Get-FirstNumber $limit @("percent", "utilization", "used_percent")
-                    if ($null -eq $used) { $used = 0 }
-                    $resetAt = ConvertTo-UnixTime (Get-Prop $limit "resets_at")
-                    $fable = [pscustomobject]@{
-                        Label = "CF"
-                        Used = [double]$used
-                        Remain = [double]([Math]::Max(0, [Math]::Min(100, 100 - $used)))
-                        ResetsAt = $resetAt
-                        Stale = $false
-                        Model = [string]$display
-                    }
-                    break
+    $limits = @()
+    $five = New-WindowState (Get-Prop $Json "five_hour") "C5"
+    $week = New-WindowState (Get-Prop $Json "seven_day") "CW"
+    if ($five) { $five.Stale = $five.Stale -or $Stale; $limits += $five }
+    if ($week) { $week.Stale = $week.Stale -or $Stale; $limits += $week }
+
+    $rawLimits = Get-Prop $Json "limits"
+    if ($rawLimits) {
+        foreach ($limit in $rawLimits) {
+            $group = Get-Prop $limit "group"
+            $scope = Get-Prop $limit "scope"
+            $model = Get-Prop $scope "model"
+            $display = Get-Prop $model "display_name"
+
+            if ($group -eq "weekly" -and $display) {
+                $used = Get-FirstNumber $limit @("percent", "utilization", "used_percent")
+                if ($null -eq $used) { $used = 0 }
+                $resetAt = ConvertTo-UnixTime (Get-Prop $limit "resets_at")
+                $limits += [pscustomobject]@{
+                    Label = "CF"
+                    Used = [double]$used
+                    Remain = [double]([Math]::Max(0, [Math]::Min(100, 100 - $used)))
+                    ResetsAt = $resetAt
+                    Stale = $Stale
+                    Model = [string]$display
                 }
+                break
             }
         }
+    }
 
-        if ($fable) { $limits += $fable }
+    if ($limits.Count -eq 0) { return $null }
 
-        return [pscustomobject]@{
-            Provider = "Claude"
-            Path = $path
-            MeasuredAt = [int64](([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeSeconds())
-            Limits = $limits
-        }
-    } catch {
-        return [pscustomobject]@{
-            Provider = "Claude"
-            Error = $_.Exception.Message
-            Limits = @()
+    return [pscustomobject]@{
+        Provider = "Claude"
+        Path = "https://api.anthropic.com/api/oauth/usage"
+        MeasuredAt = $MeasuredAt
+        Stale = $Stale
+        Limits = $limits
+    }
+}
+
+function Get-ClaudeUsage {
+    $cachePath = Get-ClaudeCachePath
+    $auth = Get-ClaudeOAuthToken
+
+    # Live path: valid token -> query the account-wide usage endpoint.
+    if ($auth -and -not $auth.Expired) {
+        $resp = Invoke-ClaudeUsageApi $auth.Token
+        if ($resp) {
+            $now = Get-UnixNow
+            try {
+                $wrapped = [pscustomobject]@{ fetchedAt = $now; data = $resp }
+                ($wrapped | ConvertTo-Json -Depth 12 -Compress) |
+                    Set-Content -LiteralPath $cachePath -Encoding UTF8
+            } catch {}
+            $parsed = ConvertFrom-ClaudeUsageJson $resp $now $false
+            if ($parsed) { return $parsed }
         }
     }
+
+    # Fallback: token missing/expired or call failed -> reuse last good snapshot,
+    # flagged Stale so the HUD can dim it. Refreshes next time Claude Code runs.
+    if (Test-Path -LiteralPath $cachePath) {
+        try {
+            $cache = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+            $data = Get-Prop $cache "data"
+            $fetchedAt = Get-FirstNumber $cache @("fetchedAt")
+            if ($null -eq $fetchedAt) { $fetchedAt = Get-UnixNow }
+            if ($data) {
+                return ConvertFrom-ClaudeUsageJson $data ([int64]$fetchedAt) $true
+            }
+        } catch {}
+    }
+
+    return $null
 }
 
 function New-SpendLimitState {

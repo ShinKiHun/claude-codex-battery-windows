@@ -6,14 +6,25 @@ A small Windows tray and floating-bar monitor inspired by
 This is an unofficial Windows experiment, not affiliated with the original
 project.
 
-It reads local usage data only:
+It reads account usage from the same local sources the official tools use:
 
-- Claude Code: `%USERPROFILE%\.claude\MEMORY\STATE\usage-cache.json`
-- Codex: first asks the local Codex app-server for `account/usage/read` and
-  `account/rateLimits/read`, then falls back to
-  `%USERPROFILE%\.codex\sessions\**\*.jsonl`, parsing only `rate_limits`
+- **Claude Code:** calls `GET https://api.anthropic.com/api/oauth/usage` — the
+  exact endpoint the `/usage` screen uses. This returns **server-side,
+  account-wide** utilization (5-hour window, 7-day window, and scoped top-model
+  weekly limit), so it reflects usage from all your devices and claude.ai, not
+  just this machine's logs. The OAuth access token that Claude Code already
+  stored in `%USERPROFILE%\.claude\.credentials.json` is read **read-only** to
+  authenticate the call. The token file is never modified, so the CLI's login
+  can't be broken. The last successful response is cached under
+  `%LOCALAPPDATA%\ClaudeCodexBattery\claude-usage.json`; if the token has
+  expired (it is short-lived and auto-refreshed whenever you run Claude Code),
+  the cached snapshot is shown instead, dimmed as stale.
+- **Codex:** asks the local Codex app-server for `account/rateLimits/read` and
+  `account/usage/read`, then falls back to
+  `%USERPROFILE%\.codex\sessions\**\*.jsonl`, parsing only `rate_limits`.
 
-No credentials, auth files, browser cookies, or conversation text are read.
+No passwords, browser cookies, or conversation text are read, and no token is
+ever copied by hand or written back to disk.
 
 ## Run
 
@@ -58,9 +69,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ClaudeCodexBattery.ps1
 - `C` means Claude and `X` means Codex.
 - Claude batteries are shown as 5-hour, weekly, and scoped top-model weekly
   limits when present.
-- Codex batteries are shown as monthly, 5-hour, and weekly windows when the
-  local Codex app-server exposes them. Otherwise it shows the available 5-hour
-  and weekly windows from local session logs.
+- Codex batteries are shown as 5-hour and weekly windows. A monthly-credit
+  battery only appears when the Codex app-server actually returns it
+  (`individualLimit` / `credits.balance`). On some plans (for example `edu`) the
+  app-server returns `individualLimit: null` and `credits.balance: null`, so the
+  monthly `3,658 / 20,000` style figure is simply **not available from any local
+  Codex source** — the data is not in the response, so it cannot be shown.
 - The number inside each battery is the remaining percent.
 - Raw Codex token usage can be shown with `-ShowTokenUsage`, but it is hidden by
   default because it does not tell you how much quota remains.
