@@ -6,6 +6,23 @@ A small Windows tray and floating-bar monitor inspired by
 This is an unofficial Windows experiment, not affiliated with the original
 project.
 
+## Two editions
+
+- **`ClaudeCodexBatteryTaskbar.ps1` — taskbar edition (recommended).** A
+  transparent bar that sits *on* the taskbar and blends in (no gray box), Claude
+  accounts only, labeled by email prefix. It auto-places itself based on your
+  taskbar's icon alignment: a **center-aligned** taskbar puts the bar on the
+  **left** (the right is crowded by the tray), a **left-aligned** taskbar puts it
+  on the **right**. Override with `-Side Left|Right|Auto` and nudge with
+  `-LeftMargin` / `-RightMargin`.
+  - **Launch:** run `Install-StartMenu.ps1` once, then Start → type
+    "Claude Battery" → Enter (single instance; a second launch just no-ops).
+  - **Close:** right-click the bar (or its tray icon) → Exit. Reopen from Start.
+- **`ClaudeCodexBattery.ps1` — original floating edition.** Gray floating bar with
+  both Claude and Codex, shown above the taskbar. Start via `Start-Battery.cmd`.
+
+Both read usage the same way:
+
 It reads account usage from the same local sources the official tools use:
 
 - **Claude Code:** calls `GET https://api.anthropic.com/api/oauth/usage` — the
